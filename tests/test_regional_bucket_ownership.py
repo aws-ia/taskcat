@@ -1,9 +1,9 @@
 from unittest.mock import Mock
 from uuid import uuid4
 
-import pytest
 from botocore.exceptions import ClientError
 
+import pytest
 from taskcat._dataclasses import S3BucketObj
 from taskcat._s3_stage import _sync_wrap
 from taskcat.exceptions import TaskCatException
