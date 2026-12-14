@@ -21,7 +21,7 @@ def bucket():
     return S3BucketObj(
         name="taskcat-artifacts",
         region="us-west-2",
-        account_id="111122223333",
+        account_id="123456789012",
         partition="aws",
         s3_client=client,
         sigv4=False,
