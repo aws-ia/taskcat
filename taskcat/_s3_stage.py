@@ -53,4 +53,5 @@ def _sync_wrap(bucket, project_name, project_root, dry_run, exclude_prefix):
         project_root,
         bucket.object_acl,
         dry_run=dry_run,
+        expected_bucket_owner_args=bucket.expected_bucket_owner_args,
     )

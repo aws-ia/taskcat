@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Mapping, NewType, Optional, Union
 from uuid import UUID, uuid5
 
 import boto3
+from botocore.exceptions import ClientError
 
 from dataclasses_jsonschema import FieldEncoder, JsonSchemaMixin
 from taskcat._cfn.template import Template
@@ -270,6 +271,12 @@ class S3BucketObj:
     org_id: str
 
     @property
+    def expected_bucket_owner_args(self) -> Dict[str, str]:
+        if self.regional_buckets and self.auto_generated:
+            return {"ExpectedBucketOwner": self.account_id}
+        return {}
+
+    @property
     def sigv4_policy(self):
         policy = {
             "Version": "2012-10-17",
@@ -312,7 +319,9 @@ class S3BucketObj:
 
         self.s3_client.create_bucket(**kwargs)
         try:
-            self.s3_client.get_waiter("bucket_exists").wait(Bucket=self.name)
+            self.s3_client.get_waiter("bucket_exists").wait(
+                Bucket=self.name, **self.expected_bucket_owner_args
+            )
 
             if not self.regional_buckets:
                 self.s3_client.put_bucket_tagging(
@@ -324,15 +333,21 @@ class S3BucketObj:
 
             if self.sigv4 is True:
                 self.s3_client.put_bucket_policy(
-                    Bucket=self.name, Policy=self.sigv4_policy
+                    Bucket=self.name,
+                    Policy=self.sigv4_policy,
+                    **self.expected_bucket_owner_args,
                 )
             if self.org_id is not None:
                 self.s3_client.put_bucket_policy(
-                    Bucket=self.name, Policy=self.multi_account_policy
+                    Bucket=self.name,
+                    Policy=self.multi_account_policy,
+                    **self.expected_bucket_owner_args,
                 )
         except Exception as e:  # pylint: disable=broad-except
             try:
-                self.s3_client.delete_bucket(Bucket=self.name)
+                self.s3_client.delete_bucket(
+                    Bucket=self.name, **self.expected_bucket_owner_args
+                )
             except Exception as inner_e:  # pylint: disable=broad-except
                 LOG.warning(f"failed to remove bucket {self.name}: {inner_e}")
             raise e
@@ -343,7 +358,7 @@ class S3BucketObj:
             return
         objects_to_delete = []
         pages = self.s3_client.get_paginator("list_objects_v2").paginate(
-            Bucket=self.name
+            Bucket=self.name, **self.expected_bucket_owner_args
         )
         for page in pages:
             objects = []
@@ -360,7 +375,9 @@ class S3BucketObj:
         for objects in batched_objects:
             if objects:
                 self.s3_client.delete_objects(
-                    Bucket=self.name, Delete={"Objects": objects}
+                    Bucket=self.name,
+                    Delete={"Objects": objects},
+                    **self.expected_bucket_owner_args,
                 )
 
     def delete(self, delete_objects=False):
@@ -374,18 +391,29 @@ class S3BucketObj:
                 LOG.info(f"Cannot delete bucket {self.name} as it does not exist")
                 return
         try:
-            self.s3_client.delete_bucket(Bucket=self.name)
+            self.s3_client.delete_bucket(
+                Bucket=self.name, **self.expected_bucket_owner_args
+            )
         except self.s3_client.exceptions.NoSuchBucket:
             LOG.info(f"Cannot delete bucket {self.name} as it does not exist")
 
     def _bucket_matches_existing(self):
+        owner_args = self.expected_bucket_owner_args
         try:
-            location = self.s3_client.get_bucket_location(Bucket=self.name)[
-                "LocationConstraint"
-            ]
+            location = self.s3_client.get_bucket_location(
+                Bucket=self.name, **owner_args
+            )["LocationConstraint"]
             location = location if location else "us-east-1"
         except self.s3_client.exceptions.NoSuchBucket:
             location = None
+        except ClientError as error:
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if owner_args and status == 403:
+                raise TaskCatException(
+                    f"Cannot verify that bucket {self.name} is owned by AWS account "
+                    f"{self.account_id}. Check the bucket owner and S3 permissions."
+                ) from error
+            raise
         if location != self.region and location is not None:
             raise TaskCatException(
                 f"bucket {self.name} already exists, but is not in "

@@ -42,12 +42,23 @@ class S3Sync:
 
     exclude_remote_path_prefixes: List[str] = []
 
-    def __init__(self, s3_client, bucket, prefix, path, acl="private", dry_run=False):
+    def __init__(
+        self,
+        s3_client,
+        bucket,
+        prefix,
+        path,
+        acl="private",
+        dry_run=False,
+        *,
+        expected_bucket_owner_args=None,
+    ):
         """Syncronizes local file system with an s3 bucket/prefix"""
         if prefix != "" and not prefix.endswith("/"):
             prefix = prefix + "/"
         self.s3_client = s3_client
         self.dry_run = dry_run
+        self.expected_bucket_owner_args = expected_bucket_owner_args or {}
         self.exclude_patterns = pathspec.PathSpec.from_lines(
             "gitwildmatch",
             self.exclude_files
@@ -132,12 +143,17 @@ class S3Sync:
         while is_paginated:
             # if there's no token, this is the initial list_objects call
             if not continuation_token:
-                resp = self.s3_client.list_objects_v2(Bucket=bucket, Prefix=prefix)
+                resp = self.s3_client.list_objects_v2(
+                    Bucket=bucket, Prefix=prefix, **self.expected_bucket_owner_args
+                )
             # this is a query to get additional pages, add continuation token to get
             # next page
             else:
                 resp = self.s3_client.list_objects_v2(
-                    Bucket=bucket, Prefix=prefix, ContinuationToken=continuation_token
+                    Bucket=bucket,
+                    Prefix=prefix,
+                    ContinuationToken=continuation_token,
+                    **self.expected_bucket_owner_args,
                 )
             if "Contents" in resp:
                 for file in resp["Contents"]:
@@ -180,7 +196,9 @@ class S3Sync:
                 for i in range(0, len(remove_from_s3), 1000)
             ]:
                 response = self.s3_client.delete_objects(
-                    Bucket=bucket, Delete={"Objects": objects}
+                    Bucket=bucket,
+                    Delete={"Objects": objects},
+                    **self.expected_bucket_owner_args,
                 )
                 if "Errors" in response.keys():
                     for error in response["Errors"]:
@@ -228,7 +246,7 @@ class S3Sync:
                     local_filename,
                     bucket,
                     prefix + s3_path,
-                    ExtraArgs={"ACL": acl},
+                    ExtraArgs={"ACL": acl, **self.expected_bucket_owner_args},
                     Config=TransferConfig(use_threads=False),
                 )
                 break
