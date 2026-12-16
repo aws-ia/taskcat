@@ -1,0 +1,663 @@
+# Release workflow
+#
+# A maintainer starts this workflow by hand on main and types the version
+# being released. The typed version must already be the version in
+# pyproject.toml at that commit: typing it is a statement of intent, not a way
+# to choose a version. Bumping pyproject.toml happens in an ordinary pull
+# request, reviewed like any other change, before this workflow ever runs.
+#
+# Four jobs, each holding only what it needs:
+#
+#   check     Read-only. Refuses anything that is not this exact situation: a
+#             dispatch on main, a version that matches pyproject.toml and is
+#             higher than the previous release reachable from this commit, no
+#             tag for this version on another commit, and a commit whose push
+#             ran Unit Tests, Static Tests and Workflow lint successfully.
+#             Rehearsals skip the two tag rules, so an already released version
+#             can be rehearsed without another version bump.
+#   build     Read-only. Builds the sdist and the wheel with tools pinned by
+#             hash, checks their names, and uploads them as one artifact.
+#             A rehearsal uses <version>.dev<run id> in its checkout only, so
+#             it never occupies a release version on the index.
+#   publish   The only job with `id-token: write`. Waits in the `release`
+#             environment for a maintainer's approval, then uploads to PyPI
+#             with trusted publishing. No token, no secret. Compares with what
+#             the index already has for this version before uploading anything.
+#             A rehearsal uses TestPyPI and the `testpypi` environment without
+#             reviewers, exercising the same download, digest check and upload.
+#   tag       The only job with `contents: write`, after `publish` succeeds.
+#             Creates the tag and the GitHub release, or verifies that they
+#             already exist and belong to this commit. Skipped in rehearsals.
+#
+# PyPI comes before the tag on purpose: a tag or a GitHub release with no
+# package behind it is a worse failure than a delayed one.
+#
+# When a run stops after it has uploaded to PyPI, the recovery is "Re-run
+# failed jobs" on that same run. A re-run keeps the commit and the built
+# files of the run. A new run would take whatever is on main by then, so the
+# publish job refuses a new run for a version that PyPI already has.
+#
+# `dry_run` runs through `publish`, uploading a development version to
+# TestPyPI. It uploads nothing to PyPI and creates no tag or GitHub release.
+# Rehearse before a release and after changes to this workflow or its setup.
+#
+# ─── Required setup ───────────────────────────────────────────────────────────
+#
+# GitHub: an environment named `release` with
+#   - required reviewers: the taskcat maintainers
+#   - "Prevent self-review" on
+#   - "Allow administrators to bypass configured protection rules" off
+#   - deployment branches limited to main
+#   Create it before this workflow's first real use. GitHub creates a missing
+#   environment with no protection when a job names it. The publish job reads
+#   these four settings and stops unless all of them hold.
+#
+# PyPI: project `taskcat` → Publishing → trusted publisher with
+#   owner aws-ia, repository taskcat, workflow release.yml, environment release.
+#   Add it after the environment exists. Remove a publisher for this workflow
+#   that names no environment.
+#
+# GitHub: an environment named `testpypi` with deployments limited to main
+#   and no required reviewers. Create it before adding the TestPyPI publisher.
+#   the publish job refuses an environment without the default-branch rule.
+#
+# TestPyPI: project `taskcat` → Publishing → trusted publisher with
+#   owner aws-ia, repository taskcat, workflow release.yml, environment testpypi.
+#   Remove a publisher for this workflow that names no environment. A fork
+#   needs its own publisher with its owner and repository on TestPyPI.
+#
+# See docs/administrative/RELEASING.md for how to run a release.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, matching pyproject.toml (for example 1.2.3)"
+        required: true
+        type: string
+      dry_run:
+        description: "Rehearse: publish a development version to TestPyPI, without tagging"
+        required: false
+        default: false
+        type: boolean
+
+# One release at a time. A second release waits for the first instead of
+# cancelling it. GitHub keeps one waiting run for a group: a third replaces
+# the second. A rehearsal has its own group, so that it neither waits behind a
+# release that is waiting for approval nor replaces one that is queued.
+concurrency:
+  group: release-${{ inputs.dry_run && 'rehearsal' || 'publish' }}
+  cancel-in-progress: false
+
+# Each job declares what it needs.
+permissions: {}
+
+defaults:
+  run:
+    # Named so that GitHub runs bash with `-e -o pipefail`: a command that
+    # fails inside a pipeline fails the step.
+    shell: bash
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # to look up workflow runs for this commit, by workflow file
+    outputs:
+      version: ${{ steps.tags.outputs.version }}
+      previous_tag: ${{ steps.tags.outputs.previous_tag }}
+    steps:
+      # A dispatch can be started from any branch. The release environment
+      # and the PyPI publisher also restrict this, but failing here, with the
+      # branch named, tells a maintainer why at once.
+      - name: Require a dispatch on the default branch
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "${REF}" != "refs/heads/${DEFAULT_BRANCH}" ]]; then
+            echo "::error::This run started from ${REF}. Release must be run from refs/heads/${DEFAULT_BRANCH}."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history and tags, for the ancestor check below
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The version of record is the one in pyproject.toml, read with the
+      # standard library's TOML parser. No Poetry program runs in this job.
+      # Nothing is written to the outputs before both versions are validated.
+      - name: Validate the version and find the previous release
+        id: tags
+        env:
+          TYPED_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # Three numbers without leading zeros, so that comparing versions as
+          # text and as numbers gives the same answer.
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["poetry"]["version"])')"
+          if [[ ! "${version}" =~ ${pattern} ]]; then
+            echo "::error::The version in pyproject.toml is not of the form 1.2.3."
+            exit 1
+          fi
+          if [[ "${TYPED_VERSION}" != "${version}" ]]; then
+            echo "::error::The typed version does not match pyproject.toml at this commit, which says ${version}."
+            exit 1
+          fi
+
+          case "${DRY_RUN}" in
+            true)
+              echo "Rehearsal: skipping the previous-release and existing-tag rules."
+              {
+                echo "version=${version}"
+                echo "previous_tag="
+              } >> "${GITHUB_OUTPUT}"
+              exit 0
+              ;;
+            false) ;;
+            *)
+              echo "::error::The rehearsal flag is not a boolean."
+              exit 1
+              ;;
+          esac
+
+          # The highest tag of the form N.N.N that is an ancestor of this
+          # commit and is not the tag for this version. This version's own
+          # tag is left out because a resumed release finds it on this commit,
+          # and it is not its own predecessor.
+          previous_tag=""
+          while IFS= read -r tag; do
+            [[ -z "${tag}" ]] && continue
+            [[ "${tag}" == "${version}" ]] && continue
+            if git merge-base --is-ancestor "refs/tags/${tag}" HEAD; then
+              if [[ -z "${previous_tag}" ]] || [[ "$(printf '%s\n%s\n' "${previous_tag}" "${tag}" | sort -V | tail -1)" == "${tag}" ]]; then
+                previous_tag="${tag}"
+              fi
+            else
+              # 1 means "not an ancestor". Anything else is an error of git.
+              status=$?
+              if [[ "${status}" -ne 1 ]]; then
+                echo "::error::Could not compare tag ${tag} with this commit."
+                exit 1
+              fi
+            fi
+          done < <(git tag --list | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true)
+
+          if [[ -n "${previous_tag}" ]]; then
+            highest="$(printf '%s\n%s\n' "${previous_tag}" "${version}" | sort -V | tail -1)"
+            if [[ "${highest}" != "${version}" || "${version}" == "${previous_tag}" ]]; then
+              echo "::error::${version} is not higher than the previous release ${previous_tag}."
+              exit 1
+            fi
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${version}" > /dev/null; then
+            tagged_commit="$(git rev-parse "refs/tags/${version}^{commit}")"
+            head_commit="$(git rev-parse HEAD)"
+            if [[ "${tagged_commit}" != "${head_commit}" ]]; then
+              echo "::error::Tag ${version} already exists and points at ${tagged_commit}, not this commit (${head_commit})."
+              exit 1
+            fi
+            echo "Tag ${version} already points at this commit. This run resumes a release."
+          else
+            echo "Tag ${version} does not exist yet."
+          fi
+
+          {
+            echo "version=${version}"
+            echo "previous_tag=${previous_tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # The runs are found by workflow file, not by job or check name, so that
+      # a job of the same name in another workflow cannot satisfy this. The
+      # newest run that the push of this commit started must have finished
+      # with success. The status is read from the run: the list's own status
+      # filter can miss a run that has just finished.
+      - name: Require green Unit Tests, Static Tests and Workflow lint for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          PREVIOUS_TAG: ${{ steps.tags.outputs.previous_tag }}
+        run: |
+          {
+            echo "### Release ${VERSION}"
+            echo
+            echo "Commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${SHA}"
+            echo
+            echo "Previous release: ${PREVIOUS_TAG:-none}"
+            echo
+            echo "Checks that passed for this commit:"
+            echo
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          for workflow_file in unit-tests.yml static-tests.yml workflow-lint.yml; do
+            run="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_file}/runs" \
+              -f head_sha="${SHA}" -f event=push -f branch="${DEFAULT_BRANCH}" -f per_page=100 \
+              --jq '.workflow_runs | sort_by(.run_number) | last // empty | [.status, (.conclusion // "none"), .html_url] | @tsv')"
+            if [[ -z "${run}" ]]; then
+              echo "::error::${workflow_file} has no run for the push of commit ${SHA}."
+              exit 1
+            fi
+            IFS=$'\t' read -r status conclusion url <<< "${run}"
+            if [[ "${status}" != "completed" || "${conclusion}" != "success" ]]; then
+              echo "::error::${workflow_file} is ${status} with conclusion ${conclusion} for commit ${SHA}: ${url}"
+              exit 1
+            fi
+            echo "${workflow_file} succeeded for ${SHA}: ${url}"
+            echo "- ${workflow_file}: ${url}" >> "${GITHUB_STEP_SUMMARY}"
+          done
+
+  build:
+    name: Build
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      wheel_name: ${{ steps.digests.outputs.wheel_name }}
+      wheel_sha256: ${{ steps.digests.outputs.wheel_sha256 }}
+      sdist_name: ${{ steps.digests.outputs.sdist_name }}
+      sdist_sha256: ${{ steps.digests.outputs.sdist_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # An index does not take a file name twice. A rehearsal therefore builds
+      # a version of its own, <version>.dev<run id>, and never uses up the name
+      # of a release. The run ID is unique within a repository. If a rehearsal
+      # from another repository ever used the same version, the comparison in
+      # the publish job stops this run, and a new rehearsal gets a new number.
+      # Only this checkout changes. A release builds pyproject.toml as it is.
+      - name: Select the build version
+        id: version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          build_version="${VERSION}"
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            build_version="${VERSION}.dev${GITHUB_RUN_ID}"
+            sed -i "s/^version = \"${VERSION}\"\$/version = \"${build_version}\"/" pyproject.toml
+          fi
+
+          # Read the file back: the build must see exactly this version.
+          actual="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["poetry"]["version"])')"
+          if [[ "${actual}" != "${build_version}" ]]; then
+            echo "::error::pyproject.toml does not hold the version to build."
+            exit 1
+          fi
+          echo "Building ${build_version}"
+          echo "version=${build_version}" >> "${GITHUB_OUTPUT}"
+
+      # A fresh environment that holds the four pinned tools and nothing else.
+      # --require-hashes refuses anything that release-requirements.txt does
+      # not pin by hash, and --only-binary keeps pip from building a tool from
+      # source. No cache and no pip upgrade: a release build should not
+      # restore a cache that other workflows can write, and an upgraded pip
+      # would be an unpinned copy of the tool that enforces the hashes. The
+      # interpreter and its pip come from the runner and are trusted as such.
+      - name: Install the build tools
+        run: |
+          python -m venv "${RUNNER_TEMP}/build-env"
+          "${RUNNER_TEMP}/build-env/bin/python" -m pip install \
+            --only-binary=:all: --require-hashes -r release-requirements.txt
+
+      # poetry-core, the project's build backend, is among the pinned tools,
+      # so --no-isolation means that the build installs nothing more.
+      - name: Build the sdist and the wheel
+        run: |
+          rm -rf dist
+          "${RUNNER_TEMP}/build-env/bin/python" -m build --no-isolation --outdir dist .
+
+      - name: Check the built file names and record their digests
+        id: digests
+        env:
+          SHA: ${{ github.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.dev[1-9][0-9]*)?$ ]]; then
+            echo "::error::The build version is not a release or rehearsal version."
+            exit 1
+          fi
+          expected_wheel="taskcat-${VERSION}-py3-none-any.whl"
+          expected_sdist="taskcat-${VERSION}.tar.gz"
+          actual="$(find dist -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
+          expected="$(printf '%s\n%s\n' "${expected_wheel}" "${expected_sdist}" | sort | tr '\n' ' ')"
+          if [[ "${actual}" != "${expected}" ]]; then
+            echo "::error::dist/ does not hold exactly the two expected files, ${expected}."
+            exit 1
+          fi
+
+          wheel_sha256="$(sha256sum "dist/${expected_wheel}" | cut -d' ' -f1)"
+          sdist_sha256="$(sha256sum "dist/${expected_sdist}" | cut -d' ' -f1)"
+          for digest in "${wheel_sha256}" "${sdist_sha256}"; do
+            if [[ ! "${digest}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not compute the SHA-256 of a built file."
+              exit 1
+            fi
+          done
+
+          {
+            echo "wheel_name=${expected_wheel}"
+            echo "wheel_sha256=${wheel_sha256}"
+            echo "sdist_name=${expected_sdist}"
+            echo "sdist_sha256=${sdist_sha256}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Built ${VERSION}"
+            echo
+            echo "From commit ${SHA}. The publish job uploads these files and no others."
+            echo
+            echo "| file | sha256 |"
+            echo "|---|---|"
+            echo "| ${expected_wheel} | ${wheel_sha256} |"
+            echo "| ${expected_sdist} | ${sdist_sha256} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload the distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only a release waits for approval. The identity token names this
+    # environment, and each index trusts only its own environment name: a
+    # mistake in one target expression alone cannot publish to the other index.
+    environment: ${{ inputs.dry_run && 'testpypi' || 'release' }}
+    permissions:
+      id-token: write # PyPI Trusted Publishing (OIDC); no other job has this
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      INDEX_URL: ${{ inputs.dry_run && 'https://test.pypi.org/pypi/taskcat' || 'https://pypi.org/pypi/taskcat' }}
+      WHEEL_NAME: ${{ needs.build.outputs.wheel_name }}
+      WHEEL_SHA256: ${{ needs.build.outputs.wheel_sha256 }}
+      SDIST_NAME: ${{ needs.build.outputs.sdist_name }}
+      SDIST_SHA256: ${{ needs.build.outputs.sdist_sha256 }}
+    steps:
+      # The approval is a setting of the environment, not of this file, and
+      # GitHub creates a missing environment with no protection. This job is
+      # the only one that can upload, so the check is here, where every start
+      # and re-run of the job passes it. It reads the settings as they are
+      # now. It cannot tell who approved this run.
+      - name: Require a protected publishing environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          case "${INDEX_URL}" in
+            https://test.pypi.org/pypi/taskcat) environment=testpypi ;;
+            https://pypi.org/pypi/taskcat) environment=release ;;
+            *)
+              echo "::error::The publishing index is not an allowed target."
+              exit 1
+              ;;
+          esac
+          if ! gh api "repos/${GITHUB_REPOSITORY}/environments/${environment}" > environment.json; then
+            echo "::error::Could not read the publishing environment. Create it before publishing."
+            exit 1
+          fi
+          # Fails when the environment has no branch rule. That counts as a
+          # problem below.
+          policies="$(gh api "repos/${GITHUB_REPOSITORY}/environments/${environment}/deployment-branch-policies" \
+            --jq '[.branch_policies[] | (.type // "branch") + ":" + .name] | join(",")' 2> /dev/null)" || policies=""
+
+          problems=()
+          # TestPyPI needs no second person, but it must reject other branches:
+          # otherwise any branch's workflow could publish under this project.
+          if [[ "${environment}" == "release" ]]; then
+            jq -e '[.protection_rules[] | select(.type == "required_reviewers") | .reviewers | length] | add // 0 | . > 0' \
+              environment.json > /dev/null || problems+=("it has no required reviewers")
+            jq -e '[.protection_rules[] | select(.type == "required_reviewers") | .prevent_self_review == true] | any' \
+              environment.json > /dev/null || problems+=("self-review is not prevented")
+            jq -e '.can_admins_bypass == false' \
+              environment.json > /dev/null || problems+=("administrators can bypass its rules")
+          fi
+          if [[ "${policies}" != "branch:${DEFAULT_BRANCH}" ]]; then
+            problems+=("deployments are not limited to the branch ${DEFAULT_BRANCH}")
+          fi
+
+          if [[ "${#problems[@]}" -gt 0 ]]; then
+            for problem in "${problems[@]}"; do
+              echo "::error::The publishing environment is not protected as required: ${problem}."
+            done
+            exit 1
+          fi
+          echo "The ${environment} environment has the required settings and deploys from ${DEFAULT_BRANCH} only."
+
+      - name: Download the distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # The files that a reviewer saw in the summary of the build job must be
+      # the files that are uploaded here.
+      - name: Verify the downloaded files against the digests of the build
+        run: |
+          actual="$(find dist -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
+          expected="$(printf '%s\n%s\n' "${WHEEL_NAME}" "${SDIST_NAME}" | sort | tr '\n' ' ')"
+          if [[ "${actual}" != "${expected}" ]]; then
+            echo "::error::dist/ does not hold exactly the two expected files, ${expected}."
+            exit 1
+          fi
+
+          for pair in "${WHEEL_NAME}:${WHEEL_SHA256}" "${SDIST_NAME}:${SDIST_SHA256}"; do
+            name="${pair%%:*}"
+            expected_digest="${pair#*:}"
+            actual_digest="$(sha256sum "dist/${name}" | cut -d' ' -f1)"
+            if [[ ! "${expected_digest}" =~ ^[0-9a-f]{64}$ || "${actual_digest}" != "${expected_digest}" ]]; then
+              echo "::error::dist/${name} has SHA-256 ${actual_digest}, but the build recorded ${expected_digest}."
+              exit 1
+            fi
+          done
+
+      # Both indexes reject a second upload of a file name, even with the same
+      # bytes, so a re-run uploads only what is missing. A file on the index
+      # with another digest, a file that this run did not build, or a yanked
+      # version stops the job: someone has to look.
+      - name: Decide what still needs to be uploaded
+        id: diff
+        run: |
+          case "${INDEX_URL}" in
+            https://test.pypi.org/pypi/taskcat|https://pypi.org/pypi/taskcat) ;;
+            *)
+              echo "::error::The publishing index is not an allowed target."
+              exit 1
+              ;;
+          esac
+          if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.dev[1-9][0-9]*)?$ ]]; then
+            echo "::error::The build version is not a release or rehearsal version."
+            exit 1
+          fi
+          # Only 404 means that the index does not have this version. A failed
+          # request or another status stops the job.
+          http_status="$(curl -sS --max-time 30 -o pypi.json -w '%{http_code}' \
+            "${INDEX_URL}/${VERSION}/json")" || {
+            echo "::error::Could not reach the index to look up ${VERSION}."
+            exit 1
+          }
+          case "${http_status}" in
+            200) ;;
+            404) echo '{"info": {"yanked": false}, "urls": []}' > pypi.json ;;
+            *)
+              echo "::error::The index returned HTTP ${http_status} for taskcat ${VERSION}, not 200 or 404."
+              exit 1
+              ;;
+          esac
+
+          if ! jq -e '(.info.yanked == false) and (.urls | type == "array")' pypi.json > /dev/null; then
+            echo "::error::The index's answer for ${VERSION} is not as expected, or the version is yanked."
+            exit 1
+          fi
+
+          remote_names="$(jq -r '.urls[].filename' pypi.json)"
+          while IFS= read -r remote_name; do
+            [[ -z "${remote_name}" ]] && continue
+            if [[ "${remote_name}" != "${WHEEL_NAME}" && "${remote_name}" != "${SDIST_NAME}" ]]; then
+              echo "::error::The index has a file for ${VERSION} that this run did not build."
+              jq -r '.urls[].filename' pypi.json
+              exit 1
+            fi
+          done <<< "${remote_names}"
+
+          # A new run takes the commit that is on the branch now, which can be
+          # later than the commit that the files on the index were built from.
+          # Only a re-run of the run that uploaded them keeps that commit.
+          if [[ -n "${remote_names}" && "${GITHUB_RUN_ATTEMPT}" == "1" ]]; then
+            echo "::error::The index already has files for ${VERSION}, and this is a new run. Re-run the failed jobs of the run that uploaded them."
+            exit 1
+          fi
+
+          mkdir -p upload
+          to_upload=()
+          for name in "${WHEEL_NAME}" "${SDIST_NAME}"; do
+            local_digest="$(sha256sum "dist/${name}" | cut -d' ' -f1)"
+            remote_digest="$(jq -r --arg name "${name}" \
+              '.urls | map(select(.filename == $name)) | (.[0].digests.sha256 // empty)' pypi.json)"
+            if [[ -z "${remote_digest}" ]]; then
+              echo "${name} is not on the index yet. Will upload."
+              to_upload+=("${name}")
+            elif [[ "${remote_digest}" == "${local_digest}" ]]; then
+              echo "${name} is already on the index with the same SHA-256. Skipping."
+            else
+              echo "::error::${name} is already on the index with a different SHA-256 (${remote_digest}, not ${local_digest})."
+              exit 1
+            fi
+          done
+
+          if [[ "${#to_upload[@]}" -eq 0 ]]; then
+            echo "Nothing to upload: both files are on the index with these digests."
+            echo "has_files=false" >> "${GITHUB_OUTPUT}"
+          else
+            for name in "${to_upload[@]}"; do
+              cp "dist/${name}" "upload/${name}"
+            done
+            echo "has_files=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # Do not use skip-existing on either index: it would hide a same-name
+      # file with different bytes. The comparison above owns that decision.
+      - name: Publish to the selected index
+        if: steps.diff.outputs.has_files == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: upload/
+          repository-url: ${{ inputs.dry_run && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+
+  tag:
+    name: Tag and GitHub release
+    needs: [check, build, publish]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the only job with this; the tag and the GitHub release
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      PREVIOUS_TAG: ${{ needs.check.outputs.previous_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The checkout keeps no token; this step gets one from its own job
+      # through the gh credential helper, only for the push.
+      - name: Create the tag if it does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${VERSION}" > /dev/null; then
+            tagged_commit="$(git rev-parse "refs/tags/${VERSION}^{commit}")"
+            head_commit="$(git rev-parse HEAD)"
+            if [[ "${tagged_commit}" != "${head_commit}" ]]; then
+              echo "::error::Tag ${VERSION} exists and points at ${tagged_commit}, not this commit (${head_commit})."
+              exit 1
+            fi
+            echo "Tag ${VERSION} already points at this commit."
+            exit 0
+          fi
+
+          if [[ -n "${PREVIOUS_TAG}" ]]; then
+            body="$(git --no-pager log --no-merges --oneline "${PREVIOUS_TAG}..HEAD" --pretty='- %h %s')"
+          else
+            body="$(git --no-pager log --no-merges --oneline --pretty='- %h %s')"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "${VERSION}" -m "${body}"
+          gh auth setup-git
+          git push origin "refs/tags/${VERSION}"
+
+      - name: Create the GitHub release if it does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The tag on GitHub must be on this commit now, whether the step
+          # above created it or found it. An annotated tag has a peeled entry
+          # (`^{}`) that names its commit; a lightweight tag has only the ref.
+          remote_commit="$(git ls-remote origin "refs/tags/${VERSION}^{}" | cut -f1)"
+          if [[ -z "${remote_commit}" ]]; then
+            remote_commit="$(git ls-remote origin "refs/tags/${VERSION}" | cut -f1)"
+          fi
+          if [[ "${remote_commit}" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Tag ${VERSION} on GitHub does not point at this commit."
+            exit 1
+          fi
+
+          # A published release for this tag is the release of this commit. A
+          # prerelease is not what this workflow makes, so it stops there. Only
+          # "not found" leads to a new release; another error stops the job.
+          if prerelease="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}" --jq .prerelease 2> release-error.txt)"; then
+            if [[ "${prerelease}" != "false" ]]; then
+              echo "::error::A GitHub release for ${VERSION} exists and is marked as a prerelease."
+              exit 1
+            fi
+            echo "A GitHub release for ${VERSION} already exists."
+            exit 0
+          fi
+          if ! grep -q "HTTP 404" release-error.txt; then
+            cat release-error.txt >&2
+            echo "::error::Could not look up the GitHub release for ${VERSION}."
+            exit 1
+          fi
+
+          if [[ -n "${PREVIOUS_TAG}" ]]; then
+            gh release create "${VERSION}" --title "${VERSION}" --verify-tag --generate-notes --notes-start-tag "${PREVIOUS_TAG}"
+          else
+            gh release create "${VERSION}" --title "${VERSION}" --verify-tag --generate-notes
+          fi
