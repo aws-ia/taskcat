@@ -1,0 +1,13 @@
+# zizmor configuration. https://docs.zizmor.sh/configuration/
+#
+# The workflow lint job runs `zizmor --min-severity=medium` with this file
+# (.github/workflows/workflow-lint.yml).
+
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Every action is pinned to a full commit SHA. A tag or a branch can be
+        # moved to other code. The convention is to put the version in a
+        # comment after the SHA; this rule checks the SHA, not the comment.
+        "*": hash-pin

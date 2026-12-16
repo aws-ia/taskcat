@@ -1,0 +1,25 @@
+# Dependabot configuration
+# - github-actions: keeps workflow action versions current. Workflows pin each
+#   action to a commit SHA with the version in a comment; Dependabot updates both.
+# - pip: version updates for runtime and dev dependencies
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Propose a release only after it has been public for a week.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5

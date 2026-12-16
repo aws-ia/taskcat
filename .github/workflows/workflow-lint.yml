@@ -1,0 +1,102 @@
+# Workflow lint
+#
+# Checks the GitHub Actions configuration of this repository on every pull
+# request and on every push to main:
+#
+#   actionlint   workflow syntax and expressions, and shellcheck on `run:` scripts
+#   zizmor       security audit: unpinned actions, checkout tokens left on disk,
+#                broad permissions, template injection, dangerous triggers
+#
+# actionlint fails on any diagnostic. zizmor fails on a finding of medium
+# severity or higher, and on a file that it cannot read. The job names,
+# `actionlint` and `zizmor`, are meant to be required status checks on main.
+# There is no `paths:` filter: a required check that does not run stays pending
+# and blocks the pull request.
+#
+# A pull request runs its own copy of this file. A required check name does not
+# protect the check's definition, so changes to this file and to
+# .github/zizmor.yml need a maintainer's review.
+#
+# A deliberate exception is an inline `# zizmor: ignore[<rule>]` comment with
+# the reason next to it.
+
+name: Workflow lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Each download is checked against the SHA-256 recorded here.
+env:
+  ACTIONLINT_VERSION: "1.7.12"
+  # actionlint_<version>_linux_amd64.tar.gz, from the release's checksums file.
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  SHELLCHECK_VERSION: "0.11.0"
+  # shellcheck-v<version>.linux.x86_64.tar.xz, computed from the release asset.
+  SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+  ZIZMOR_VERSION: "1.33.1"
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint and shellcheck
+        run: |
+          cd "${RUNNER_TEMP}"
+          actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "${actionlint_archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${actionlint_archive}"
+          echo "${ACTIONLINT_SHA256}  ${actionlint_archive}" | sha256sum --check
+          tar -xzf "${actionlint_archive}" actionlint
+
+          shellcheck_archive="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL -o "${shellcheck_archive}" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${shellcheck_archive}"
+          echo "${SHELLCHECK_SHA256}  ${shellcheck_archive}" | sha256sum --check
+          tar -xJf "${shellcheck_archive}" "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+          ./actionlint --version
+          "./shellcheck-v${SHELLCHECK_VERSION}/shellcheck" --version
+
+      # Without a shellcheck binary, actionlint skips the shell checks and
+      # reports nothing, so the binary is named here.
+      - name: Run actionlint
+        run: |
+          "${RUNNER_TEMP}/actionlint" -color \
+            -shellcheck "${RUNNER_TEMP}/shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        run: |
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+          installed="$(zizmor --version)"
+          echo "${installed}"
+          [[ "${installed}" == "zizmor ${ZIZMOR_VERSION}" ]]
+
+      - name: Run zizmor
+        env:
+          # The online audits read the GitHub API, for example to check that a
+          # pinned SHA belongs to the action's repository. Read access is enough.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zizmor --strict-collection --min-severity=medium --no-progress .
