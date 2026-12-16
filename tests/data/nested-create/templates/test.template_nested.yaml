@@ -6,12 +6,13 @@ Resources:
       AssumeRolePolicyDocument:
         Statement: [{Action: 'sts:AssumeRole', Effect: Allow, Principal: {Service: lambda.amazonaws.com}}]
         Version: 2012-10-17
-      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AWSLambdaExecute']
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
   LambdaFunction:
     Type: AWS::Lambda::Function
     Properties:
       Description: taskcat functional test
-      Runtime: python3.7
+      Runtime: python3.12
       Code:
           ZipFile: |
             import cfnresponse
