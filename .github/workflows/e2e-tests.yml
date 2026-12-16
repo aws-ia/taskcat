@@ -1,0 +1,354 @@
+# E2E tests, after a maintainer approves
+#
+# The e2e tests create real AWS resources, so each run waits for a maintainer.
+#
+# When the unit tests of a pull request pass, this workflow starts for the head
+# commit of that pull request. It sets a pending `e2e` status on the commit and
+# waits in the `e2e` environment. To run the tests, a reviewer of that
+# environment follows the Details link of the status and approves the run under
+# "Review deployments". Review the commit first: the approval lets its code run
+# in the project's AWS account.
+#
+# An approval covers one commit. A push to the pull request starts a new run
+# that waits for its own approval, and the build refuses a commit that is no
+# longer the head of the pull request. A re-run of the build waits for approval
+# again. A commit gets one run: while its `e2e` status is pending or success,
+# a later unit test run for the same commit offers no second one.
+#
+# GitHub runs this workflow from the default branch, so a pull request cannot
+# change it. The workflow does not check out or run code from the pull request.
+# It starts a CodeBuild project in the project's AWS account. That project
+# fetches the approved commit and runs it with its own scoped role. The result
+# is a commit status named `e2e` on the approved commit.
+#
+# The unit test result decides only when a run is offered. A pull request can
+# change its own unit test workflow, so the approval is the control.
+#
+# ─── Required setup ───────────────────────────────────────────────────────────
+#
+# AWS: an IAM OIDC provider for GitHub Actions, a controller role that can start
+# the CodeBuild project and read its result, and the CodeBuild project with its
+# own build role.
+#
+# GitHub: an environment named `e2e`, limited to the default branch, with
+# required reviewers and these variables:
+#   E2E_CONTROLLER_ROLE_ARN   ARN of the controller role
+#   E2E_AWS_REGION            Region of the CodeBuild project
+#   E2E_CODEBUILD_PROJECT     name of the CodeBuild project
+# The reviewers of the environment are the people who can start a run. Turn off
+# the administrator bypass of the environment, or an administrator can start
+# one without a review.
+#
+# The controller role trusts only this workflow file on the default branch, in
+# this environment, so protect the default branch: whoever can push to it can
+# change this file. The build job stops when the environment has no required
+# reviewers, because it would then have started without an approval.
+
+name: E2E Tests
+
+# The name says what the run is for, or why it offers nothing: the workflow
+# starts whenever the unit tests finish, also after a push. The title of the
+# pull request helps a person find the run. Its author chooses the title, so
+# the commit, which comes from GitHub, is beside it.
+run-name: >-
+  ${{
+  github.event.workflow_run.event != 'pull_request'
+  && format('E2E not offered: unit tests ran for a {0}', github.event.workflow_run.event)
+  || github.event.workflow_run.conclusion != 'success'
+  && format('E2E not offered: unit tests ended with {0} for {1}', github.event.workflow_run.conclusion, github.event.workflow_run.display_title)
+  || format('E2E for {0} at {1}', github.event.workflow_run.display_title, github.event.workflow_run.head_sha)
+  }}
+
+on:
+  # This trigger gives a workflow the repository's credentials for an event
+  # that a pull request causes. It is safe here because the workflow reads the
+  # event as data only: the head commit, the branch name and the repository
+  # name. It never checks out, builds or runs anything from the pull request,
+  # and the job that reaches AWS waits for a reviewer.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Unit Tests]
+    types: [completed]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    name: Find the pull request
+    # The path keeps a second workflow file with the same name from starting a
+    # run.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/unit-tests.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      statuses: write
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+      number: ${{ steps.find.outputs.number }}
+    steps:
+      # The event of a pull request from a fork does not name the pull request,
+      # so look it up: open, into the default branch, from the tested branch of
+      # the tested repository, with the tested commit as its head. The branch
+      # and owner names come from the pull request's author, so they are passed
+      # as data and never become part of a command.
+      - name: Find the open pull request for the tested commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_REPOSITORY_ID: ${{ github.event.workflow_run.head_repository.id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The unit test run has no head commit."
+            exit 1
+          fi
+          # An empty owner or branch widens the search below to other pull
+          # requests, so stop when the event does not name the head.
+          if [[ -z "${HEAD_OWNER}" || -z "${HEAD_BRANCH}" || ! "${HEAD_REPOSITORY_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::notice::The unit test run does not name its head repository and branch. There is nothing to run."
+            exit 0
+          fi
+
+          # One open pull request can exist for a branch and a base, so one
+          # page holds every candidate.
+          pulls="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open -f base="${DEFAULT_BRANCH}" \
+            -f head="${HEAD_OWNER}:${HEAD_BRANCH}" -f per_page=100)"
+          numbers="$(jq -r --arg sha "${HEAD_SHA}" --arg branch "${HEAD_BRANCH}" \
+            --argjson repository "${HEAD_REPOSITORY_ID}" \
+            '.[] | select(.head.sha == $sha and .head.ref == $branch and .head.repo.id == $repository) | .number' \
+            <<< "${pulls}")"
+
+          # No match means the pull request has new commits or is closed. The
+          # new commits get their own run.
+          if [[ -z "${numbers}" ]]; then
+            echo "::notice::No open pull request into ${DEFAULT_BRANCH} has ${HEAD_SHA} as its head. There is nothing to run."
+            exit 0
+          fi
+          if [[ ! "${numbers}" =~ ^[0-9]+$ ]]; then
+            echo "::error::More than one open pull request matches ${HEAD_SHA}."
+            exit 1
+          fi
+
+          # One run for a commit. A second unit test run for the same commit,
+          # or a second pull request with the same head, would otherwise put a
+          # finished result back to pending and leave two runs that report to
+          # the same status. A re-run of this run continues, because the status
+          # is its own.
+          read -r state url < <(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/status" \
+            --jq '.statuses[] | select(.context == "e2e") | [.state, .target_url] | @tsv') || true
+          if [[ ("${state}" == "pending" || "${state}" == "success") && "${url}" != "${RUN_URL}" ]]; then
+            echo "::notice::Commit ${HEAD_SHA} has an e2e run that is ${state}. To run it again, re-run that run; the e2e status of the commit links to it."
+            exit 0
+          fi
+
+          echo "sha=${HEAD_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "number=${numbers}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "E2E run for pull request #${numbers} at commit \`${HEAD_SHA}\`."
+            echo
+            echo "It waits for approval in the \`e2e\` environment. Review the commit before you approve:"
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${numbers}/commits/${HEAD_SHA}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Mark the commit as waiting for approval
+        if: steps.find.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.find.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state=pending -f context=e2e \
+            -f description="Waiting for a maintainer to approve the e2e run" \
+            -f target_url="${RUN_URL}" > /dev/null
+
+  run:
+    # A fixed name: GitHub shows the name of a skipped job as written, so an
+    # expression here would appear as text. The commit is in the run name, and
+    # the pull request number is in the summary of the first job.
+    name: Run in CodeBuild
+    needs: resolve
+    if: needs.resolve.outputs.sha != ''
+    runs-on: ubuntu-latest
+    environment: e2e
+    # Shorter than the one-hour session of the controller role. The waits below
+    # add up to less: 15 minutes for a free slot, 5 in the queue, 30 for the build.
+    timeout-minutes: 55
+    permissions:
+      id-token: write
+      statuses: write
+    steps:
+      # The approval is a setting of the environment, not of this file, and
+      # GitHub creates a missing environment with no protection. This job is
+      # the only one that reaches AWS, so the check is here, where every start
+      # and re-run of the job passes it: stop unless `e2e` has required
+      # reviewers.
+      - name: Require an approval gate on the e2e environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! rules="$(gh api "repos/${GITHUB_REPOSITORY}/environments/e2e" --jq '[.protection_rules[].type] | join(",")')"; then
+            echo "::error::Could not read the e2e environment. Create it with required reviewers."
+            exit 1
+          fi
+          case ",${rules}," in
+            *,required_reviewers,*)
+              echo "The e2e environment has required reviewers."
+              ;;
+            *)
+              echo "::error::The e2e environment has no required reviewers, so this job started without an approval. Add them."
+              exit 1
+              ;;
+          esac
+
+      - name: Mark the commit as running
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state=pending -f context=e2e \
+            -f description="E2E build approved and running" \
+            -f target_url="${RUN_URL}" > /dev/null
+
+      - name: Assume the controller role
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.E2E_CONTROLLER_ROLE_ARN }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          role-session-name: e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # The tests share one AWS account, and the CodeBuild project runs one
+      # build at a time. A run that is approved during a build waits here. The
+      # limit is in AWS and not in a GitHub concurrency group, because a
+      # workflow in a pull request can join a group and cancel its jobs.
+      - name: Start the build
+        id: start
+        env:
+          PROJECT: ${{ vars.E2E_CODEBUILD_PROJECT }}
+          APPROVED_SHA: ${{ needs.resolve.outputs.sha }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+        run: |
+          error_file="${RUNNER_TEMP}/start-build-error.txt"
+          deadline=$((SECONDS + 900))
+          while true; do
+            if build_id="$(aws codebuild start-build --project-name "${PROJECT}" \
+              --idempotency-token "e2e-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+              --environment-variables-override \
+              "name=APPROVED_SHA,value=${APPROVED_SHA},type=PLAINTEXT" \
+              "name=PR_NUMBER,value=${PR_NUMBER},type=PLAINTEXT" \
+              --query build.id --output text 2> "${error_file}")"; then
+              break
+            fi
+            if ! grep -q AccountLimitExceededException "${error_file}" || ((SECONDS >= deadline)); then
+              cat "${error_file}" >&2
+              exit 1
+            fi
+            echo "Another e2e build is running. Waiting for it to finish."
+            sleep 30
+          done
+          echo "Started build ${build_id} for commit ${APPROVED_SHA}."
+          echo "build_id=${build_id}" >> "${GITHUB_OUTPUT}"
+
+      - name: Wait for the build
+        id: wait
+        env:
+          BUILD_ID: ${{ steps.start.outputs.build_id }}
+        run: |
+          while true; do
+            status="$(aws codebuild batch-get-builds --ids "${BUILD_ID}" \
+              --query 'builds[0].buildStatus' --output text)"
+            if [[ "${status}" != "IN_PROGRESS" ]]; then
+              break
+            fi
+            sleep 15
+          done
+          echo "Build ${BUILD_ID} finished with status ${status}."
+          echo "status=${status}" >> "${GITHUB_OUTPUT}"
+
+      # The build status above is the result. The log is here to help the
+      # author of the pull request, and a problem with it does not change the
+      # result.
+      - name: Show the build log
+        if: always() && steps.start.outputs.build_id != ''
+        continue-on-error: true
+        env:
+          BUILD_ID: ${{ steps.start.outputs.build_id }}
+        run: |
+          read -r group stream < <(aws codebuild batch-get-builds --ids "${BUILD_ID}" \
+            --query 'builds[0].logs.[groupName,streamName]' --output text)
+
+          # The log holds output of pull request code. Stop GitHub from reading
+          # workflow commands in it.
+          token="$(openssl rand -hex 16)"
+          echo "::stop-commands::${token}"
+          trap 'echo "::${token}::"' EXIT
+
+          next=""
+          note="[the build log is longer than shown here]"
+          for _ in $(seq 1 10); do
+            args=(--log-group-name "${group}" --log-stream-name "${stream}" --start-from-head --output json)
+            if [[ -n "${next}" ]]; then
+              args+=(--next-token "${next}")
+            fi
+            if ! page="$(aws logs get-log-events "${args[@]}")"; then
+              note="[could not read the build log]"
+              break
+            fi
+            jq -r '.events[].message | rtrimstr("\n")' <<< "${page}"
+            new="$(jq -r '.nextForwardToken' <<< "${page}")"
+            if [[ "${new}" == "${next}" ]]; then
+              note=""
+              break
+            fi
+            next="${new}"
+          done
+          if [[ -n "${note}" ]]; then
+            echo "${note}"
+          fi
+
+      - name: Fail unless the build succeeded
+        env:
+          STATUS: ${{ steps.wait.outputs.status }}
+        run: |
+          [[ "${STATUS}" == "SUCCEEDED" ]]
+
+  report:
+    name: Report the result
+    needs: [resolve, run]
+    if: always() && needs.resolve.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Set the commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RESULT: ${{ needs.run.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ "${RESULT}" == "success" ]]; then
+            state=success
+            description="E2E build succeeded"
+          else
+            state=failure
+            description="E2E run ended with result: ${RESULT}"
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state="${state}" -f context=e2e \
+            -f description="${description}" -f target_url="${RUN_URL}" > /dev/null
