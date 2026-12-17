@@ -16,21 +16,8 @@ Resources:
           Action:
           - sts:AssumeRole
       Path: "/"
-      Policies:
-      - PolicyName: lambda_policy
-        PolicyDocument:
-          Version: '2012-10-17'
-          Statement:
-          - Effect: Allow
-            Action:
-            - logs:CreateLogGroup
-            - logs:CreateLogStream
-            - logs:PutLogEvents
-            Resource: arn:aws:logs:*:*:*
-          - Effect: Allow
-            Action:
-            - cloudformation:DescribeStacks
-            Resource: "*"
+      ManagedPolicyArns:
+      - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
   GenID:
     Type: AWS::Lambda::Function
     Properties:
@@ -54,7 +41,7 @@ Resources:
             - "       send(event, context, 'SUCCESS', responseData)"
             - "       return token"
       Handler: index.handler
-      Runtime: python3.7
+      Runtime: python3.12
       Timeout: 5
       Role:
         Fn::GetAtt:
