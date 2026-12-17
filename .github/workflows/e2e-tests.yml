@@ -10,39 +10,35 @@
 # in the project's AWS account.
 #
 # An approval covers one commit. A push to the pull request starts a new run
-# that waits for its own approval, and the build refuses a commit that is no
-# longer the head of the pull request. A re-run of the build waits for approval
-# again. A commit gets one run: while its `e2e` status is pending or success,
-# a later unit test run for the same commit offers no second one.
+# that waits for its own approval. The test job refuses a commit that is no
+# longer the head of the pull request. A re-run waits for approval and checks
+# the head again. While a commit's `e2e` status is pending
+# or success, a later unit test run for that commit offers no second one.
 #
 # GitHub runs this workflow from the default branch, so a pull request cannot
-# change it. The workflow does not check out or run code from the pull request.
-# It starts a CodeBuild project in the project's AWS account. That project
-# fetches the approved commit and runs it with its own scoped role. The result
-# is a commit status named `e2e` on the approved commit.
+# change it. The test job fetches the approved commit without a GitHub token.
+# Its code runs inside a container with credentials for the AWS test role.
+# Runs can overlap. On the runner, a later run sweeps leftover fixture buckets
+# and top-level stacks between two hours and one year old. Two hours exceeds
+# both the 45-minute job timeout and the one-hour AWS session. A quiet month
+# still leaves time for a later run to clean up.
 #
 # The unit test result decides only when a run is offered. A pull request can
 # change its own unit test workflow, so the approval is the control.
 #
 # ─── Required setup ───────────────────────────────────────────────────────────
 #
-# AWS: an IAM OIDC provider for GitHub Actions, a controller role that can start
-# the CodeBuild project and read its result, and the CodeBuild project with its
-# own build role.
+# AWS: an IAM OIDC provider for GitHub Actions and one role for the tests.
+# Scope its permissions to the fixtures. Its trust must match this workflow
+# file on the default branch, the repository ID and the environment subject
+# repo:<owner>/<repo>:environment:e2e. Use the repository's
+# actual subject prefix, including immutable IDs if enabled.
 #
 # GitHub: an environment named `e2e`, limited to the default branch, with
-# required reviewers and these variables:
-#   E2E_CONTROLLER_ROLE_ARN   ARN of the controller role
-#   E2E_AWS_REGION            Region of the CodeBuild project
-#   E2E_CODEBUILD_PROJECT     name of the CodeBuild project
-# The reviewers of the environment are the people who can start a run. Turn off
-# the administrator bypass of the environment, or an administrator can start
-# one without a review.
-#
-# The controller role trusts only this workflow file on the default branch, in
-# this environment, so protect the default branch: whoever can push to it can
-# change this file. The build job stops when the environment has no required
-# reviewers, because it would then have started without an approval.
+# required reviewers, administrator bypass disabled and these variables:
+#   E2E_ROLE_ARN     ARN of the test role
+#   E2E_AWS_REGION   AWS Region for the tests
+# Protect the default branch: whoever can push to it can change this file.
 
 name: E2E Tests
 
@@ -60,11 +56,9 @@ run-name: >-
   }}
 
 on:
-  # This trigger gives a workflow the repository's credentials for an event
-  # that a pull request causes. It is safe here because the workflow reads the
-  # event as data only: the head commit, the branch name and the repository
-  # name. It never checks out, builds or runs anything from the pull request,
-  # and the job that reaches AWS waits for a reviewer.
+  # A reviewer approves one commit in the environment named by the AWS role's
+  # trust. The job has no repository permissions. Pull request code runs only
+  # in a container with the scoped AWS role. The workflow does not use a cache.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [Unit Tests]
     types: [completed]
@@ -175,156 +169,168 @@ jobs:
             -f target_url="${RUN_URL}" > /dev/null
 
   run:
-    # A fixed name: GitHub shows the name of a skipped job as written, so an
-    # expression here would appear as text. The commit is in the run name, and
-    # the pull request number is in the summary of the first job.
-    name: Run in CodeBuild
+    name: Run the e2e tests
     needs: resolve
     if: needs.resolve.outputs.sha != ''
     runs-on: ubuntu-latest
     environment: e2e
-    # Shorter than the one-hour session of the controller role. The waits below
-    # add up to less: 15 minutes for a free slot, 5 in the queue, 30 for the build.
-    timeout-minutes: 55
+    timeout-minutes: 45
     permissions:
       id-token: write
-      statuses: write
     steps:
-      # The approval is a setting of the environment, not of this file, and
-      # GitHub creates a missing environment with no protection. This job is
-      # the only one that reaches AWS, so the check is here, where every start
-      # and re-run of the job passes it: stop unless `e2e` has required
-      # reviewers.
+      # GitHub creates a missing environment without protection.
       - name: Require an approval gate on the e2e environment
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! rules="$(gh api "repos/${GITHUB_REPOSITORY}/environments/e2e" --jq '[.protection_rules[].type] | join(",")')"; then
-            echo "::error::Could not read the e2e environment. Create it with required reviewers."
+          environment="$(gh api "repos/${GITHUB_REPOSITORY}/environments/e2e")"
+          if ! jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)' <<< "${environment}" > /dev/null; then
+            echo "::error::The e2e environment has no required reviewers."
             exit 1
           fi
-          case ",${rules}," in
-            *,required_reviewers,*)
-              echo "The e2e environment has required reviewers."
-              ;;
-            *)
-              echo "::error::The e2e environment has no required reviewers, so this job started without an approval. Add them."
-              exit 1
-              ;;
-          esac
+          if ! jq -e '.can_admins_bypass == false' <<< "${environment}" > /dev/null; then
+            echo "::error::Administrator bypass must be disabled on the e2e environment."
+            exit 1
+          fi
 
-      - name: Mark the commit as running
+      - name: Check the AWS test settings
         env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROLE: ${{ vars.E2E_ROLE_ARN }}
+          REGION: ${{ vars.E2E_AWS_REGION }}
         run: |
-          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
-            -f state=pending -f context=e2e \
-            -f description="E2E build approved and running" \
-            -f target_url="${RUN_URL}" > /dev/null
+          if [[ ! "${ROLE}" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/([a-zA-Z0-9+=,.@_-]+/)*[a-zA-Z0-9+=,.@_-]+$ ]]; then
+            echo "::error::Set E2E_ROLE_ARN to the ARN of the AWS test role."
+            exit 1
+          fi
+          if [[ ! "${REGION}" =~ ^[a-z]{2}(-[a-z0-9]+)+-[0-9]+$ ]]; then
+            echo "::error::Set E2E_AWS_REGION to the AWS Region for the tests."
+            exit 1
+          fi
 
-      - name: Assume the controller role
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.E2E_CONTROLLER_ROLE_ARN }}
-          aws-region: ${{ vars.E2E_AWS_REGION }}
-          role-session-name: e2e-${{ github.run_id }}-${{ github.run_attempt }}
-
-      # The tests share one AWS account, and the CodeBuild project runs one
-      # build at a time. A run that is approved during a build waits here. The
-      # limit is in AWS and not in a GitHub concurrency group, because a
-      # workflow in a pull request can join a group and cancel its jobs.
-      - name: Start the build
-        id: start
+      - name: Fetch the approved commit
         env:
-          PROJECT: ${{ vars.E2E_CODEBUILD_PROJECT }}
           APPROVED_SHA: ${{ needs.resolve.outputs.sha }}
           PR_NUMBER: ${{ needs.resolve.outputs.number }}
         run: |
-          error_file="${RUNNER_TEMP}/start-build-error.txt"
-          deadline=$((SECONDS + 900))
-          while true; do
-            if build_id="$(aws codebuild start-build --project-name "${PROJECT}" \
-              --idempotency-token "e2e-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-              --environment-variables-override \
-              "name=APPROVED_SHA,value=${APPROVED_SHA},type=PLAINTEXT" \
-              "name=PR_NUMBER,value=${PR_NUMBER},type=PLAINTEXT" \
-              --query build.id --output text 2> "${error_file}")"; then
-              break
-            fi
-            if ! grep -q AccountLimitExceededException "${error_file}" || ((SECONDS >= deadline)); then
-              cat "${error_file}" >&2
-              exit 1
-            fi
-            echo "Another e2e build is running. Waiting for it to finish."
-            sleep 30
-          done
-          echo "Started build ${build_id} for commit ${APPROVED_SHA}."
-          echo "build_id=${build_id}" >> "${GITHUB_OUTPUT}"
+          if [[ ! "${APPROVED_SHA}" =~ ^[0-9a-f]{40}$ || ! "${PR_NUMBER}" =~ ^[0-9]{1,9}$ ]]; then
+            echo "::error::Expected a full commit SHA and a pull request number."
+            exit 1
+          fi
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          git init --quiet --template= src
+          cd src
+          git config core.hooksPath /dev/null
+          git fetch --quiet --no-tags --depth 1 "https://github.com/${GITHUB_REPOSITORY}" "refs/pull/${PR_NUMBER}/head"
+          head="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          if [[ "${head}" != "${APPROVED_SHA}" ]]; then
+            echo "::error::The head of pull request #${PR_NUMBER} is ${head}, not the approved ${APPROVED_SHA}. Approve the run for the new head."
+            exit 1
+          fi
+          git checkout --quiet --detach "${head}"
+          echo "Fetched pull request #${PR_NUMBER} at ${head}."
 
-      - name: Wait for the build
-        id: wait
-        env:
-          BUILD_ID: ${{ steps.start.outputs.build_id }}
+      - name: Assume the AWS test role
+        id: credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          role-session-name: e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Run the three AWS scripts in a container
         run: |
-          while true; do
-            status="$(aws codebuild batch-get-builds --ids "${BUILD_ID}" \
-              --query 'builds[0].buildStatus' --output text)"
-            if [[ "${status}" != "IN_PROGRESS" ]]; then
-              break
-            fi
-            sleep 15
-          done
-          echo "Build ${BUILD_ID} finished with status ${status}."
-          echo "status=${status}" >> "${GITHUB_OUTPUT}"
-
-      # The build status above is the result. The log is here to help the
-      # author of the pull request, and a problem with it does not change the
-      # result.
-      - name: Show the build log
-        if: always() && steps.start.outputs.build_id != ''
-        continue-on-error: true
-        env:
-          BUILD_ID: ${{ steps.start.outputs.build_id }}
-        run: |
-          read -r group stream < <(aws codebuild batch-get-builds --ids "${BUILD_ID}" \
-            --query 'builds[0].logs.[groupName,streamName]' --output text)
-
-          # The log holds output of pull request code. Stop GitHub from reading
-          # workflow commands in it.
+          # Pull request output is a log, not a source of workflow commands.
           token="$(openssl rand -hex 16)"
           echo "::stop-commands::${token}"
           trap 'echo "::${token}::"' EXIT
 
-          next=""
-          note="[the build log is longer than shown here]"
-          for _ in $(seq 1 10); do
-            args=(--log-group-name "${group}" --log-stream-name "${stream}" --start-from-head --output json)
-            if [[ -n "${next}" ]]; then
-              args+=(--next-token "${next}")
+          # To update the digest: docker buildx imagetools inspect python:3.12-bookworm
+          docker run --rm -i --mount "type=bind,source=${GITHUB_WORKSPACE}/src,target=/src" --workdir /src \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp/home --cap-drop=ALL --security-opt=no-new-privileges \
+            --pids-limit=1024 --memory=4g \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION -e AWS_DEFAULT_REGION \
+            python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7 bash -seuo pipefail <<'TESTS'
+          mkdir -p "${HOME}"
+          python -m venv /tmp/e2e-venv < /dev/null
+          export PATH="/tmp/e2e-venv/bin:${PATH}"
+          python -m pip install --quiet . < /dev/null
+          taskcat --version < /dev/null
+          cd e2e/tests
+          failed=""
+          for script in test_cli.sh test_import.sh test_stack_url_helper.sh; do
+            echo "=== ${script}"
+            if BIN=taskcat COV_CMD="" bash "./${script}" < /dev/null; then
+              echo "PASSED: ${script}"
+            else
+              echo "FAILED: ${script}"
+              failed="${failed} ${script}"
             fi
-            if ! page="$(aws logs get-log-events "${args[@]}")"; then
-              note="[could not read the build log]"
-              break
-            fi
-            jq -r '.events[].message | rtrimstr("\n")' <<< "${page}"
-            new="$(jq -r '.nextForwardToken' <<< "${page}")"
-            if [[ "${new}" == "${next}" ]]; then
-              note=""
-              break
-            fi
-            next="${new}"
           done
-          if [[ -n "${note}" ]]; then
-            echo "${note}"
+          if [[ -n "${failed}" ]]; then
+            echo "e2e failed:${failed}"
+            exit 1
           fi
+          echo "e2e passed: all three scripts"
+          TESTS
 
-      - name: Fail unless the build succeeded
-        env:
-          STATUS: ${{ steps.wait.outputs.status }}
+      - name: Sweep recent idle fixtures
+        if: always() && steps.credentials.outcome == 'success'
+        working-directory: ${{ runner.temp }}
+        shell: python
         run: |
-          [[ "${STATUS}" == "SUCCEEDED" ]]
+          import json
+          import signal
+          import subprocess
+          from datetime import datetime, timedelta, timezone
+          from fnmatch import fnmatchcase
+
+          # Leave active runs alone. Give a later run a year to sweep leftovers.
+          minimum_age = timedelta(hours=2)
+          maximum_age = timedelta(days=365)
+          now = datetime.now(timezone.utc)
+          projects = ("nested-create", "badtemplateurl", "retain-resources")
+
+          def stop_sweep(signum, frame):
+              print("::warning::Sweep reached its 10-minute budget. A later run can retry.")
+              raise SystemExit(0)
+
+          signal.signal(signal.SIGALRM, stop_sweep)
+          signal.alarm(10 * 60)
+
+          def eligible(name, timestamp):
+              created = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+              age = now - created
+              if age <= minimum_age:
+                  print(f"Keeping recent fixture {name}, created {timestamp}")
+              return minimum_age < age < maximum_age
+
+          def aws(*args, stdout):
+              try:
+                  return subprocess.run(["aws", *args], stdout=stdout, check=True, timeout=120).stdout
+              except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                  print(f"::warning::{error}")
+
+          def listing(key, *args):
+              data = aws(*args, "--output", "json", stdout=subprocess.PIPE)
+              return json.loads(data)[key] if data is not None else []
+
+          def delete(*args):
+              print("Sweeping:", *args, flush=True)
+              aws(*args, stdout=subprocess.DEVNULL)
+
+          for region in ("us-east-1", "us-east-2"):
+              for stack in listing("StackSummaries", "cloudformation", "list-stacks", "--region", region):
+                  if (stack.get("ParentId") or stack["StackStatus"] in ("DELETE_COMPLETE", "DELETE_IN_PROGRESS")
+                      or not stack["StackName"].startswith(tuple(f"tCaT-{p}-" for p in projects))):
+                      continue
+                  if eligible(stack["StackId"], stack["CreationTime"]):
+                      delete("cloudformation", "delete-stack", "--region", region, "--stack-name", stack["StackId"])
+
+          for bucket in listing("Buckets", "s3api", "list-buckets"):
+              name = bucket["Name"]
+              if name.startswith(tuple(f"tcat-{p}-" for p in projects)) or fnmatchcase(name, "taskcat-*-logs-*"):
+                  if eligible(name, bucket["CreationDate"]):
+                      delete("s3", "rb", f"s3://{name}", "--force")
 
   report:
     name: Report the result
@@ -344,7 +350,7 @@ jobs:
         run: |
           if [[ "${RESULT}" == "success" ]]; then
             state=success
-            description="E2E build succeeded"
+            description="E2E tests passed"
           else
             state=failure
             description="E2E run ended with result: ${RESULT}"
