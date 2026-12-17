@@ -23,3 +23,5 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    # This entry is also meant to cover release-requirements.txt, the
+    # hash-pinned build tools that .github/workflows/release.yml installs.

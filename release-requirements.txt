@@ -1,0 +1,37 @@
+# Build toolchain for .github/workflows/release.yml's build job.
+#
+# Pinned by hash so that the release build runs the exact bytes listed here,
+# not whatever PyPI serves on the day the workflow runs. `pip install
+# --require-hashes -r release-requirements.txt` refuses anything else,
+# including a transitive dependency that is not pinned here.
+#
+# poetry-core is the project's build backend (see pyproject.toml's
+# [build-system]); listing it here and running `python -m build --no-isolation`
+# means the build never installs the Poetry program or reaches out for the
+# backend during the build.
+#
+# Regenerate with uv, from the root of the repository:
+#   printf 'build\npoetry-core\n' > release-build.in
+#   uv pip compile --generate-hashes --python-version 3.12 release-build.in \
+#     -o release-requirements.txt
+#   rm release-build.in
+# then restore this header, since uv overwrites it with its own.
+#
+# The pip entry in .github/dependabot.yml covers the requirement files in this
+# directory. If it does not propose updates for this file, add an entry for it.
+build==1.6.1 \
+    --hash=sha256:51cc11666391ab6f092070437ac747002ff46f3e4113a3622177ee6b488bfc53 \
+    --hash=sha256:ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7
+    # direct requirement
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2 \
+    --hash=sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a
+    # via build
+poetry-core==2.5.0 \
+    --hash=sha256:81d04c9253b19d0604718268d781867c8f7b2128e5b25bbf1e84141eec6b89c4 \
+    --hash=sha256:98ee465b66f7e14bb9fbe68fb5e00d0cff184f036993ec94610ae4b5612f3add
+    # direct requirement; the project's build backend
+pyproject-hooks==1.3.3 \
+    --hash=sha256:5fc53fdac9f7bd63fbcdc868fb5f90b4784d78a53a3d3388cd738b807441a20b \
+    --hash=sha256:defda19b854fa0d3bd4f76ea4ddcba8abd7dcfcdd585a6690ade050744fc5f43
+    # via build
