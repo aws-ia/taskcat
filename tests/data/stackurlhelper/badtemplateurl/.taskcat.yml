@@ -2,6 +2,7 @@
 project:
   owner: owner@company.com
   name: badtemplateurl
+  package_lambda: false
   regions:
     - us-east-1
   #  - us-west-2

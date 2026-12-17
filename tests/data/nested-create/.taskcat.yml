@@ -1,5 +1,6 @@
 project:
   name: nested-create
+  package_lambda: false
   regions:
   - us-east-1
 tests:
