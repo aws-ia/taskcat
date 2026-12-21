@@ -1,6 +1,7 @@
 ---
 project:
   name: retain-resources
+  package_lambda: false
   regions:
     - us-east-1
     - us-east-2
