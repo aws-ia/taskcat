@@ -3,6 +3,8 @@ from pathlib import Path
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 from taskcat import Config
+from taskcat._cfn.stack import Stack
+from taskcat._cfn.threaded import Stacker
 from taskcat._tui import TerminalPrinter
 from taskcat.exceptions import TaskCatException
 from taskcat.testing import CFNTest
@@ -220,6 +222,49 @@ class TestCFNTest(unittest.TestCase):
         td_mock.status.assert_called()
         td_mock.delete_stacks.assert_called_once()
 
+    def _deployed_stack(self, name: str, status: str):
+        # CloudFormation reports DELETE_IN_PROGRESS as soon as a delete is requested
+        client = MagicMock()
+        response = {"StackStatus": status, "StackStatusReason": f"{name} reason"}
+        client.describe_stacks.return_value = {"Stacks": [response]}
+        client.delete_stack.side_effect = lambda **_: response.update(
+            StackStatus="DELETE_IN_PROGRESS", StackStatusReason="User Initiated"
+        )
+        region = MagicMock()
+        region.client.return_value = client
+        stack_id = f"arn:aws:cloudformation:us-east-1:123456789012:stack/{name}/1"
+        stack = Stack(region, stack_id, MagicMock(), "default")
+        self.addCleanup(lambda: stack._timer.cancel())
+        stack.refresh()
+        return stack
+
+    @patch("taskcat.testing._cfn_test.Config")
+    def test_clean_up_raises_for_failed_stack_being_deleted(self, mock_config: mm):
+        cfn_test = CFNTest(mock_config(), dont_wait_for_delete=True)
+        failed = self._deployed_stack("failed", "CREATE_FAILED")
+        created = self._deployed_stack("created", "CREATE_COMPLETE")
+        cfn_test.test_definition = Stacker("project", {})
+        cfn_test.test_definition.stacks.extend([failed, created])
+
+        with self.assertRaises(TaskCatException) as ex:
+            cfn_test.clean_up()
+
+        self.assertEqual(failed.status, "DELETE_IN_PROGRESS")
+        self.assertIn(failed.id, str(ex.exception))
+        self.assertIn("failed reason", str(ex.exception))
+        self.assertNotIn(created.id, str(ex.exception))
+
+    @patch("taskcat.testing._cfn_test.Config")
+    def test_clean_up_passes_for_created_stack_being_deleted(self, mock_config: mm):
+        cfn_test = CFNTest(mock_config(), dont_wait_for_delete=True)
+        created = self._deployed_stack("created", "CREATE_COMPLETE")
+        cfn_test.test_definition = Stacker("project", {})
+        cfn_test.test_definition.stacks.append(created)
+
+        cfn_test.clean_up()
+
+        self.assertEqual(created.status, "DELETE_IN_PROGRESS")
+
     @patch("taskcat.testing._cfn_test.Config")
     def test_end_no_delete(self, mock_config: mm):
         cfn_test = CFNTest(mock_config(), no_delete=True)
@@ -237,7 +282,7 @@ class TestCFNTest(unittest.TestCase):
         cfn_test = CFNTest(mock_config(), keep_failed=True)
 
         td_mock = MagicMock()
-        td_mock.status.return_value = {"COMPLETE": [1], "FAILED": []}
+        td_mock.status.return_value = {"COMPLETE": [1], "FAILED": {}}
 
         cfn_test.test_definition = td_mock
 
@@ -245,7 +290,7 @@ class TestCFNTest(unittest.TestCase):
 
         td_mock.delete_stacks.assert_called_once_with({"status": "CREATE_COMPLETE"})
 
-        td_mock.status.return_value = {"COMPLETE": [1], "FAILED": [1]}
+        td_mock.status.return_value = {"COMPLETE": [1], "FAILED": {"id": "reason"}}
 
         # Should fail if a stack fails.
         with self.assertRaises(TaskCatException) as ex:
