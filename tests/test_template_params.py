@@ -531,6 +531,22 @@ class TestParamGen(unittest.TestCase):
         )
         self.assertEqual(pg.param_value, "blah")
 
+    def test_secretsmanager_parameter(self):
+        arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:my_secret-AbCdEf"
+        secret = r'{"user": "admin", "password": "a\1b\d"}'
+        for secret_id in ("my_secret", arn):
+            with self.subTest(secret_id=secret_id):
+                client = mock.Mock()
+                client.get_secret_value.return_value = {"SecretString": secret}
+                class_kwargs = copy.deepcopy(self.class_kwargs)
+                class_kwargs["param_dict"] = {
+                    "Example": f"$[taskcat_secretsmanager_{secret_id}]"
+                }
+                class_kwargs["boto_client"] = mock.Mock(return_value=client)
+                pg = ParamGen(**class_kwargs)
+                client.get_secret_value.assert_called_once_with(SecretId=secret_id)
+                self.assertEqual(pg.results, {"Example": secret})
+
     def test__get_project_name(self):
         input_params = {"Project_Name": "$[taskcat_project_name]"}
         bclient = MockClient
