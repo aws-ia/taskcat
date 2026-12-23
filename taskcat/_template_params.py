@@ -172,6 +172,12 @@ class ParamGen:
 
             # $[taskcat_ssm_X]
             self._get_ssm_param_value_wrapper(self.RE_SSM_PARAMETER)
+
+            # $[taskcat_secretsmanager_X]
+            self._get_secretsmanager_param_value_wrapper(
+                self.RE_SECRETSMANAGER_PARAMETER
+            )
+
             # $[taskcat_current_region]
             self._regex_replace_param_value(
                 self.RE_CURRENT_REGION, self._gen_current_region()
@@ -448,7 +454,7 @@ class ParamGen:
             sm_value_str = self.regxfind(
                 secretsmanager_param_value_regex, self.param_value
             )
-            sm_arn = "_".join(sm_value_str.split("_")[2:])
+            sm_arn = "_".join(sm_value_str[:-1].split("_")[2:])
             param_value = fetch_secretsmanager_parameter_value(
                 self._boto_client, sm_arn
             )
@@ -463,5 +469,8 @@ class ParamGen:
 
     def _regex_replace_param_value(self, regex_pattern, func_output):
         if self.regxfind(regex_pattern, self.param_value):
-            self.param_value = re.sub(regex_pattern, str(func_output), self.param_value)
+            # A function, because a string would have its backslashes interpreted.
+            self.param_value = re.sub(
+                regex_pattern, lambda _: str(func_output), self.param_value
+            )
             self.mutated_params[self.param_name] = self.param_value
