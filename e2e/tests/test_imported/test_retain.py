@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 
 import yaml
+from botocore.exceptions import WaiterError
 
 from taskcat.testing import CFNTest
 
@@ -31,6 +32,15 @@ class TestRetain(unittest.TestCase):
                 assert "logs" in bucket_name
 
                 assert stack.region.name in bucket_name
+
+        staging_buckets = {stack.region.s3_bucket.name for stack in stacks}
+        self.assertTrue(staging_buckets, "Expected a staging bucket for this run")
+        waiter = stacks[0].region.s3_bucket.s3_client.get_waiter("bucket_not_exists")
+        for name in staging_buckets:
+            try:
+                waiter.wait(Bucket=name)
+            except WaiterError as error:
+                raise AssertionError(f"Staging bucket left behind: {name}") from error
 
     def test_from_dict(self):
         taskcat_config = self.template_dir / ".taskcat.yml"
