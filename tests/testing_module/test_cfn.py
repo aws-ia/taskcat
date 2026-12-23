@@ -126,6 +126,26 @@ class TestCFNTest(unittest.TestCase):
             cfn_test.result, list, "Should set result to a list of stacks."
         )
 
+    @patch("taskcat.testing._cfn_test.Stacker")
+    @patch("taskcat.testing._cfn_test.stage_in_s3")
+    def test_cleanup_deletes_the_staging_bucket(self, stage, _stacker):
+        region = MagicMock(partition="aws", account_id="123456789012")
+        s3 = region.session.client.return_value
+        s3.exceptions.NoSuchBucket = KeyError
+        s3.get_bucket_location.side_effect = KeyError
+        self.base_config.get_artifact_regions = Mock(
+            return_value={"taskcat-json": {"us-east-1": region}}
+        )
+        config = MagicMock()
+        config.get_buckets = self.base_config.get_buckets
+        config.config.project.package_lambda = False
+
+        with CFNTest(config, printer=Mock(), lint_disable=True):
+            staged = stage.call_args.args[0]["taskcat-json"]["us-east-1"].name
+
+        s3.delete_bucket.assert_called_once_with(Bucket=staged)
+        s3.create_bucket.assert_called_once_with(Bucket=staged)
+
     def test_run_failure(self):
         # We should test what happens when a stack fails.
         # Right now the current behavior is to just throw an exception
