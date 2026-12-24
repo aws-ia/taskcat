@@ -144,6 +144,8 @@ class CFNTest(BaseTest):  # pylint: disable=too-many-instance-attributes
             return
 
         status = self.test_definition.status()
+        # Keep these now, a failed stack is no longer FAILED once it is being deleted.
+        failed = status["FAILED"]
 
         # Delete Stacks
         if self.no_delete:
@@ -178,10 +180,9 @@ class CFNTest(BaseTest):  # pylint: disable=too-many-instance-attributes
         # - grabbing the status again to ensure everything deleted OK.
 
         status = self.test_definition.status()
-        if len(status["FAILED"]) > 0:
-            raise TaskCatException(
-                f'One or more stacks failed to create: {status["FAILED"]}'
-            )
+        failed = {**status["FAILED"], **failed}
+        if failed:
+            raise TaskCatException(f"One or more stacks failed to create: {failed}")
 
     def report(
         self,
