@@ -6,7 +6,7 @@ name = "taskcat"
 packages = [{include = "taskcat"}]
 
 [tool.poetry.dependencies]
-pathspec = '0.10.3'
+pathspec = '1.1.1'
 reprint = "*"
 tabulate = ">=0.8.2, <1.0"
 cfn_lint = ">=0.83.3,<2.0"
