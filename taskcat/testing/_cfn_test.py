@@ -54,6 +54,7 @@ class CFNTest(BaseTest):  # pylint: disable=too-many-instance-attributes
         """  # noqa: B950
         super().__init__(config)
         self.test_definition: Stacker
+        self._staging_buckets = {}
         self.test_names = test_names
         self.regions = regions
         self.skip_upload = skip_upload
@@ -88,6 +89,7 @@ class CFNTest(BaseTest):  # pylint: disable=too-many-instance-attributes
             )
 
         buckets = self.config.get_buckets(boto3_cache)
+        self._staging_buckets = buckets
 
         if not self.skip_upload:
             # 1. lint
@@ -162,13 +164,11 @@ class CFNTest(BaseTest):  # pylint: disable=too-many-instance-attributes
         #  error events
 
         # Delete Templates and Buckets
-        buckets = self.config.get_buckets()
-
         if not self.no_delete or (
             self.keep_failed is True and len(status["FAILED"]) == 0
         ):
             deleted: ListType[str] = []
-            for test in buckets.values():
+            for test in self._staging_buckets.values():
                 for bucket in test.values():
                     if (bucket.name not in deleted) and not bucket.regional_buckets:
                         bucket.delete(delete_objects=True)
