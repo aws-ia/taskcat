@@ -200,7 +200,6 @@ class LambdaBuild:
             for member in tar.getmembers():
                 if member.name.startswith("output/"):
                     member.name = member.name[len("output/") :]
-                    tar.extract(member)
 
             def is_within_directory(directory, target):
 

@@ -145,3 +145,21 @@ def test_extracts_safe_members(tmp_path, extraction_mode):
     assert (package_path / "sub" / "link").resolve() == (
         package_path / "lambda.zip"
     ).resolve()
+
+
+def test_extracts_only_into_package_path(tmp_path, extraction_mode):
+    # members of the docker /output/ archive must not touch the working directory
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_bytes(b"original")
+
+    package_path = _run_extract(
+        tmp_path,
+        [
+            ("output", "dir", None),
+            ("output/.git", "dir", None),
+            ("output/.git/config", "file", None),
+        ],
+    )
+
+    assert (tmp_path / ".git" / "config").read_bytes() == b"original"
+    assert (package_path / ".git" / "config").read_bytes() == b"x"
